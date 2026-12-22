@@ -1,3 +1,4 @@
+import html
 import re
 import time
 from urllib.parse import urljoin, urlparse
@@ -34,6 +35,13 @@ DOT_PATTERN = r"\s*[\[\(\{]\s*dot\s*[\]\)\}]\s*"   # matches [dot], (dot), { dot
 FAKE_DOMAINS = ["example.com", "domain.com", "email.com", "yourdomain.com", "yourcompany.com"]
 FILE_ENDINGS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".css", ".js")
 
+# Sitemap settings
+SITEMAP_FILE_LIMIT = 4        # most sitemap files we open per company
+SITEMAP_ADDRESS_LIMIT = 5000  # most addresses we take from one sitemap file
+SITEMAP_MAX_DEPTH = 3         # /en/about/leadership is fine, deeper pages are articles
+JUNK_WORDS = {"template", "templates", "old", "test", "draft", "staging", "backup", "copy"}  # leftover pages
+DOCUMENT_ENDINGS = FILE_ENDINGS + (".pdf", ".xml", ".zip", ".doc", ".docx", ".xls", ".xlsx")
+
 
 def fetch_page(url):
     """Download one page. Return (parsed page, final address after redirects).
@@ -47,6 +55,17 @@ def fetch_page(url):
         print("  Failed:", url, "- status", response.status_code)
         return None, url
     return BeautifulSoup(response.text, "html.parser"), response.url
+
+
+def fetch_text(url):
+    """Download a file as plain text (used for sitemaps). Return None if it fails."""
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=10)
+    except requests.RequestException:
+        return None
+    if response.status_code != 200:
+        return None
+    return response.text
 
 
 def load_robot_rules(homepage):
@@ -64,9 +83,9 @@ def load_robot_rules(homepage):
 
 
 def same_site(url_a, url_b):
-    """True if both links belong to the same website (www. is ignored)."""
-    domain_a = urlparse(url_a).netloc.lower().removeprefix("www.")
-    domain_b = urlparse(url_b).netloc.lower().removeprefix("www.")
+    """True if both links belong to the same website (www. and port numbers are ignored)."""
+    domain_a = (urlparse(url_a).hostname or "").removeprefix("www.")
+    domain_b = (urlparse(url_b).hostname or "").removeprefix("www.")
     return domain_a == domain_b
 
 
@@ -79,7 +98,7 @@ def page_type_of(label):
 
 
 def find_useful_links(soup, homepage, wanted_types):
-    """Return same-site links of the wanted types, most important type first."""
+    """Return (link, page type) pairs from the menu, most important type first."""
     useful = []
     for link in soup.find_all("a", href=True):
         full_url = urljoin(homepage, link["href"]).split("#")[0]
@@ -100,7 +119,79 @@ def find_useful_links(soup, homepage, wanted_types):
     # Sort by the priority order of PAGE_TYPES (contact first, careers last)
     priority = list(PAGE_TYPES)
     useful.sort(key=lambda pair: priority.index(pair[1]))
-    return [url for url, page_type in useful]
+    return useful
+
+
+def read_sitemap(sitemap_url):
+    """Return (addresses listed in one sitemap file, True if it is an index of sitemaps)."""
+    if sitemap_url.lower().endswith(".gz"):
+        return [], False  # compressed sitemaps are skipped to keep things simple
+    text = fetch_text(sitemap_url)
+    if text is None:
+        return [], False
+    addresses = re.findall(r"<loc>\s*(.*?)\s*</loc>", text, flags=re.IGNORECASE | re.DOTALL)
+    addresses = [html.unescape(a) for a in addresses[:SITEMAP_ADDRESS_LIMIT]]
+    return addresses, "<sitemapindex" in text.lower()
+
+
+def find_sitemap_links(homepage, rules, wanted_types):
+    """Return (link, page type) pairs listed in the site's sitemap, most important type first."""
+    # robots.txt may say where the sitemap is; otherwise try the usual address
+    queue = list(rules.site_maps() or [urljoin(homepage, "/sitemap.xml")])
+    files_opened = 0
+    addresses = []
+    while queue and files_opened < SITEMAP_FILE_LIMIT:
+        sitemap_url = queue.pop(0)
+        if not same_site(sitemap_url, homepage):
+            continue
+        if not rules.can_fetch(HEADERS["User-Agent"], sitemap_url):
+            continue
+        time.sleep(DELAY_SECONDS)
+        files_opened += 1
+        found, is_index = read_sitemap(sitemap_url)
+        if is_index:
+            found.sort(key=lambda a: "page" not in a.lower())  # page sitemaps first
+            queue.extend(found)
+        else:
+            addresses.extend(found)
+
+    useful = []
+    for address in addresses:
+        address = address.split("#")[0]
+        path = urlparse(address).path
+        if not same_site(address, homepage) or path in ("", "/"):
+            continue
+        if path.lower().endswith(DOCUMENT_ENDINGS):
+            continue  # files, not web pages
+        parts = [p for p in path.split("/") if p]
+        if len(parts) > SITEMAP_MAX_DEPTH:
+            continue  # deep pages are articles or single profiles
+        if len(re.split(r"[-_]", parts[-1])) > MAX_LABEL_WORDS:
+            continue  # a long address ending is a headline, not a menu page
+        path_words = set(re.split(r"[-_/]", path.lower()))
+        if path_words & JUNK_WORDS:
+            continue  # old, test or template pages the site forgot to remove
+        page_type = page_type_of(path.lower())
+        if page_type in wanted_types and address not in [u for u, t in useful]:
+            useful.append((address, page_type))
+
+    # Most important type first; within a type, shorter addresses first
+    priority = list(PAGE_TYPES)
+    useful.sort(key=lambda pair: (priority.index(pair[1]), pair[0].count("/")))
+    return useful
+
+
+def merge_links(menu_pairs, sitemap_pairs):
+    """Join menu and sitemap links without duplicates. Return (links in order, sitemap-only links)."""
+    combined = list(menu_pairs)
+    sitemap_only = []
+    for url, page_type in sitemap_pairs:
+        if url.rstrip("/") not in [u.rstrip("/") for u, t in combined]:
+            combined.append((url, page_type))
+            sitemap_only.append(url)
+    priority = list(PAGE_TYPES)
+    combined.sort(key=lambda pair: priority.index(pair[1]))  # stable: menu links stay ahead within a type
+    return [url for url, page_type in combined], sitemap_only
 
 
 def unhide_text(text):
@@ -211,6 +302,7 @@ def crawl_company(homepage, wanted_types, max_pages):
     pages_failed = []
     pages_skipped = []
     pages_left_site = []
+    sitemap_only = []
 
     # Step 1: Read the homepage
     if not rules.can_fetch(HEADERS["User-Agent"], homepage):
@@ -230,7 +322,10 @@ def crawl_company(homepage, wanted_types, max_pages):
             pages_read.append(homepage)
             for contact in extract_contacts(home_soup, homepage):
                 add_contact(all_contacts, contact)
-            useful_links = find_useful_links(home_soup, homepage, wanted_types)
+            menu_pairs = find_useful_links(home_soup, homepage, wanted_types)
+            # The sitemap can list pages that the menu does not show
+            sitemap_pairs = find_sitemap_links(homepage, rules, wanted_types)
+            useful_links, sitemap_only = merge_links(menu_pairs, sitemap_pairs)
 
     # Step 2: Read the useful pages, politely and within the page limit
     for url in useful_links[: max_pages - 1]:
@@ -259,6 +354,7 @@ def crawl_company(homepage, wanted_types, max_pages):
             "pages_failed": pages_failed,
             "pages_skipped_by_robots": pages_skipped,
             "pages_left_site": pages_left_site,
+            "found_only_in_sitemap": sitemap_only,
             "seconds_taken": round(time.time() - start_time, 1),
         },
     }
